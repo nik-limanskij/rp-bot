@@ -1,4 +1,5 @@
 import asyncio
+import logging
 import os
 import random
 import sqlite3
@@ -20,13 +21,19 @@ TOKEN = os.getenv("TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 
-print("=== BOT v17 (SQLite) ===")
+print("=== BOT v18 (SQLite + error handler) ===")
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s | %(levelname)s | %(name)s | %(message)s",
+)
+logger = logging.getLogger(__name__)
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 BOT_NAME = "@love_fantasies_rp_bot"
-PENDING_SUGGEST = set()  # можно оставить в памяти: обрывы ввода — краткоживущая штука
+PENDING_SUGGEST = set()
 
 ACTIONS = {
     "hug": {
@@ -131,7 +138,8 @@ ACTIONS = {
 
 # ---------- БАЗА ДАННЫХ ----------
 _conn = sqlite3.connect(DB_PATH)
-_conn.execute("PRAGMA journal_mode=WAL")  # спокойнее переживает одновременные обращения
+_conn.execute("PRAGMA journal_mode=WAL")
+
 
 def init_db():
     cur = _conn.cursor()
@@ -167,6 +175,7 @@ def init_db():
         cur.execute("INSERT OR IGNORE INTO counters (name, value) VALUES (?, 0)", (name,))
     _conn.commit()
 
+
 def bump_counter(name: str, by: int = 1):
     _conn.execute(
         "INSERT INTO counters (name, value) VALUES (?, ?) "
@@ -175,19 +184,23 @@ def bump_counter(name: str, by: int = 1):
     )
     _conn.commit()
 
+
 def get_counter(name: str) -> int:
     row = _conn.execute("SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
     return row[0] if row else 0
 
+
 def bump_action(action: str):
     _conn.execute("UPDATE action_counts SET count = count + 1 WHERE action = ?", (action,))
     _conn.commit()
+
 
 def top_actions(limit: int = 14):
     return _conn.execute(
         "SELECT action, count FROM action_counts ORDER BY count DESC LIMIT ?",
         (limit,),
     ).fetchall()
+
 
 def add_user(user_id: int, first_name: str, invited_by: int | None = None) -> bool:
     """Возвращает True, если пользователь новый."""
@@ -198,11 +211,14 @@ def add_user(user_id: int, first_name: str, invited_by: int | None = None) -> bo
     _conn.commit()
     return cur.rowcount > 0
 
+
 def all_users():
     return _conn.execute("SELECT user_id, first_name FROM users").fetchall()
 
+
 def user_ids():
     return [row[0] for row in _conn.execute("SELECT user_id FROM users")]
+
 
 def bump_referral(inviter_id: int):
     _conn.execute(
@@ -212,10 +228,12 @@ def bump_referral(inviter_id: int):
     )
     _conn.commit()
 
+
 def top_inviters(limit: int = 5):
     return _conn.execute(
         "SELECT inviter_id, count FROM referrals ORDER BY count DESC LIMIT ?", (limit,)
     ).fetchall()
+
 
 def invited_total() -> int:
     return _conn.execute(
@@ -428,7 +446,9 @@ async def luck_send(callback: CallbackQuery):
 
     others = [(u, f) for u, f in all_users() if u != uid]
     if not others:
-        await callback.answer("Пока не с кем играть. Пусть кто-нибудь ещё нажмёт /start 😊", show_alert=True)
+        await callback.answer(
+            "Пока не с кем играть. Пусть кто-нибудь ещё нажмёт /start 😊", show_alert=True
+        )
         return
 
     target_id, target_name = random.choice(others)
@@ -553,12 +573,48 @@ async def handle_message(message: Message):
                 bump_counter("suggest_sent")
                 await message.answer("Спасибо, идея ушла создателю ✨", reply_markup=main_menu())
             except Exception:
-                await message.answer("Не получилось переслать. Проверь ADMIN_ID.", reply_markup=main_menu())
+                await message.answer(
+                    "Не получилось переслать. Проверь ADMIN_ID.", reply_markup=main_menu()
+                )
         else:
             await message.answer("Сохрани текст: создатель ещё не настроен.", reply_markup=main_menu())
         return
 
     await message.answer("Нажми /start, чтобы начать.", reply_markup=main_menu())
+
+
+# ---------- ГЛОБАЛЬНЫЙ ОБРАБОТЧИК ОШИБОК ----------
+@dp.errors()
+async def global_error_handler(update: object, exception: Exception):
+    logger.exception("Необработанная ошибка: %s", exception, exc_info=exception)
+
+    # Алерт создателю в личку — чтобы не пропустить настоящий баг
+    if ADMIN_ID:
+        try:
+            await bot.send_message(
+                chat_id=ADMIN_ID,
+                text=f"⚠️ Ошибка в боте:\n`{type(exception).__name__}: {exception}`",
+                parse_mode="Markdown",
+            )
+        except Exception:
+            pass
+
+    # Вежливо извинимся перед пользователем
+    if isinstance(update, Message):
+        try:
+            await update.answer(
+                "Что-то пошло не так 😔 Уже разбираюсь. Попробуй ещё раз чуть позже."
+            )
+        except Exception:
+            pass
+    elif isinstance(update, CallbackQuery):
+        try:
+            await update.answer("Что-то пошло не так 😔 Попробуй ещё раз.", show_alert=True)
+        except Exception:
+            pass
+
+    return True  # ошибка обработана, бот продолжает работать
+# -------------------------------------------------
 
 
 async def main():
