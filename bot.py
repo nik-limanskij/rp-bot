@@ -489,7 +489,7 @@ async def cmd_stats(message: Message):
         await message.answer("Эта команда только для создателя 🤫")
         return
 
-    raise RuntimeError("тест ошибки")  # ТЕСТОВАЯ СТРОКА — после проверки удалить!
+    
 
     top = top_actions()
     top_lines = "\n".join(
