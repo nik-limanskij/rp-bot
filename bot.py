@@ -22,7 +22,7 @@ TOKEN = os.getenv("TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
 DB_PATH = os.getenv("DB_PATH", "bot.db")
 
-print("=== BOT v18 (SQLite + error handler) ===")
+print("=== BOT v18 (SQLite + error handler + news) ===")
 
 logging.basicConfig(
     level=logging.INFO,
@@ -163,6 +163,9 @@ def init_db():
             inviter_id INTEGER PRIMARY KEY,
             count      INTEGER NOT NULL DEFAULT 0
         );
+        CREATE TABLE IF NOT EXISTS subscribers (
+            user_id INTEGER PRIMARY KEY
+        );
     """)
     for action in ACTIONS:
         cur.execute(
@@ -240,6 +243,24 @@ def invited_total() -> int:
     return _conn.execute(
         "SELECT COUNT(*) FROM users WHERE invited_by IS NOT NULL"
     ).fetchone()[0]
+
+
+def is_subscribed(user_id: int) -> bool:
+    return _conn.execute(
+        "SELECT 1 FROM subscribers WHERE user_id = ?", (user_id,)
+    ).fetchone() is not None
+
+
+def set_subscribed(user_id: int, value: bool):
+    if value:
+        _conn.execute("INSERT OR IGNORE INTO subscribers (user_id) VALUES (?)", (user_id,))
+    else:
+        _conn.execute("DELETE FROM subscribers WHERE user_id = ?", (user_id,))
+    _conn.commit()
+
+
+def all_subscribers():
+    return [row[0] for row in _conn.execute("SELECT user_id FROM subscribers")]
 # ---------------------------------
 
 
@@ -259,6 +280,9 @@ def main_menu() -> InlineKeyboardMarkup:
         [
             InlineKeyboardButton(text="✉️ Пригласить друга", callback_data="invite"),
             InlineKeyboardButton(text="💬 Предложить команду", callback_data="suggest"),
+        ],
+        [
+            InlineKeyboardButton(text="📰 Новости обновлений", callback_data="news"),
         ],
     ])
 
@@ -353,6 +377,33 @@ async def to_main(callback: CallbackQuery):
     await callback.message.edit_text(
         "Ну-ну, кто здесь хочет немного нежностей? 😏\n\nВыбирай кнопку — и вперёд 💋",
         reply_markup=main_menu(),
+    )
+    await callback.answer()
+
+
+@dp.callback_query(F.data == "news")
+async def news_toggle(callback: CallbackQuery):
+    uid = callback.from_user.id
+    subscribed = is_subscribed(uid)
+
+    if subscribed:
+        set_subscribed(uid, False)
+        text = "Выписал(а). Новости об обновлениях больше не придут 🙃"
+    else:
+        set_subscribed(uid, True)
+        text = (
+            "Подписался(ась) на новости! 💕\n\n"
+            "Теперь, когда у бота появятся новые действия или фишки, "
+            "первым узнаешь именно ты."
+        )
+
+    button = InlineKeyboardButton(
+        text="🔔 Подписаться" if not subscribed else "🔕 Отписаться",
+        callback_data="news",
+    )
+    await callback.message.edit_text(
+        text,
+        reply_markup=InlineKeyboardMarkup(inline_keyboard=[[button]]),
     )
     await callback.answer()
 
@@ -489,8 +540,6 @@ async def cmd_stats(message: Message):
         await message.answer("Эта команда только для создателя 🤫")
         return
 
-    
-
     top = top_actions()
     top_lines = "\n".join(
         f"• {ACTIONS[action]['label']}: {count}" for action, count in top if count > 0
@@ -513,13 +562,40 @@ async def cmd_stats(message: Message):
         f"✅ Принято: {get_counter('accepted')}\n"
         f"❌ Отклонено: {get_counter('declined')}\n"
         f"⌛ Без ответа: {unanswered}\n\n"
-        f"🎲 Бросков «удачи»: {get_counter('luck_used')}\n\n"
+        f"🎲 Бросков «удачи»: {get_counter('luck_used')}\n"
+        f"📰 Подписчиков на новости: {len(all_subscribers())}\n\n"
         f"💬 Идей: начато {get_counter('suggest_started')} | отправлено {get_counter('suggest_sent')} | брошено {get_counter('suggest_dropped')}\n\n"
         "🔥 Популярность действий:\n"
         f"{top_lines}\n\n"
         "🏆 Топ приглашающих:\n"
         f"{inviter_lines}"
     )
+
+
+@dp.message(Command("broadcast"))
+async def cmd_broadcast(message: Message):
+    if message.from_user.id != ADMIN_ID:
+        await message.answer("Эта команда только для создателя 🤫")
+        return
+
+    text = message.text.removeprefix("/broadcast").strip()
+    if not text:
+        await message.answer(
+            "Использование: /broadcast <текст новости>\n"
+            "Пример: /broadcast Добавлены новые нежности! Проверь меню 💕"
+        )
+        return
+
+    sent = failed = 0
+    for uid in all_subscribers():
+        try:
+            await bot.send_message(chat_id=uid, text=f"📰 {text}")
+            sent += 1
+        except Exception:
+            failed += 1  # заблокировали бота
+        await asyncio.sleep(0.2)  # бережём лимиты Telegram
+
+    await message.answer(f"Рассылка завершена: отправлено {sent}, не доставлено {failed}.")
 
 
 @dp.message(CommandStart())
