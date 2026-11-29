@@ -481,7 +481,7 @@ def actions_menu(page: int = 0, prefix: str = "action") -> InlineKeyboardMarkup:
 
     rows = [
         [InlineKeyboardButton(text=item["label"], callback_data=f"{prefix}:{action}")]
-        for _, item in chunk
+        for action, item in chunk
     ]
 
     nav = []
