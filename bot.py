@@ -1,6 +1,8 @@
 import asyncio
 import os
 import random
+import sqlite3
+from urllib.parse import quote
 
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
@@ -16,31 +18,15 @@ from aiogram.types import (
 
 TOKEN = os.getenv("TOKEN")
 ADMIN_ID = int(os.getenv("ADMIN_ID", "0"))
+DB_PATH = os.getenv("DB_PATH", "bot.db")
 
-print("=== BOT v16 ===")
+print("=== BOT v17 (SQLite) ===")
 
 bot = Bot(token=TOKEN)
 dp = Dispatcher()
 
 BOT_NAME = "@love_fantasies_rp_bot"
-USERS = []
-INVITED_BY = {}
-REFERRALS = {}
-
-STATS = {
-    "starts": 0,
-    "actions_menu": 0,
-    "offers_sent": 0,
-    "accepted": 0,
-    "declined": 0,
-    "luck_used": 0,
-    "suggest_started": 0,
-    "suggest_sent": 0,
-    "suggest_dropped": 0,
-}
-
-ACTION_COUNTS = {}
-PENDING_SUGGEST = set()
+PENDING_SUGGEST = set()  # можно оставить в памяти: обрывы ввода — краткоживущая штука
 
 ACTIONS = {
     "hug": {
@@ -66,7 +52,7 @@ ACTIONS = {
     },
     "pinch": {
         "label": "Ущипнуть",
-        "keywords": ["ущип", "щип", "pinch"],
+        "keywords": ["щип", "pinch"],
         "offer": "{actor} целится ущипнуть тебя",
         "accepted": "{responder} получил(а) щипок — «ай, больно!»",
         "declined": "{responder} успел(а) увернуться",
@@ -81,8 +67,8 @@ ACTIONS = {
     "slap": {
         "label": "Пощёчина («но-но»)",
         "keywords": ["пощечин", "щёлк", "slap"],
-        "offer": "{actor} отвесила звонкую пощечину со словами: «Но-но, парниша» 👋",
-        "accepted": "{responder} возмутился — только без рук!",
+        "offer": "{actor} отвесила звонкую пощечину со словами: «Но-но, парнища» 👋",
+        "accepted": "{responder} хихикнул — ладно, было весело 💕",
         "declined": "{responder} нахмурился — за что?..",
     },
     "air_kiss": {
@@ -143,8 +129,99 @@ ACTIONS = {
     },
 }
 
-for key in ACTIONS:
-    ACTION_COUNTS[key] = 0
+# ---------- БАЗА ДАННЫХ ----------
+_conn = sqlite3.connect(DB_PATH)
+_conn.execute("PRAGMA journal_mode=WAL")  # спокойнее переживает одновременные обращения
+
+def init_db():
+    cur = _conn.cursor()
+    cur.executescript("""
+        CREATE TABLE IF NOT EXISTS users (
+            user_id    INTEGER PRIMARY KEY,
+            first_name TEXT,
+            invited_by INTEGER,
+            joined_at  TEXT DEFAULT (datetime('now'))
+        );
+        CREATE TABLE IF NOT EXISTS counters (
+            name  TEXT PRIMARY KEY,
+            value INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS action_counts (
+            action TEXT PRIMARY KEY,
+            count  INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS referrals (
+            inviter_id INTEGER PRIMARY KEY,
+            count      INTEGER NOT NULL DEFAULT 0
+        );
+    """)
+    for action in ACTIONS:
+        cur.execute(
+            "INSERT OR IGNORE INTO action_counts (action, count) VALUES (?, 0)",
+            (action,),
+        )
+    for name in [
+        "starts", "actions_menu", "offers_sent", "accepted", "declined",
+        "luck_used", "suggest_started", "suggest_sent", "suggest_dropped",
+    ]:
+        cur.execute("INSERT OR IGNORE INTO counters (name, value) VALUES (?, 0)", (name,))
+    _conn.commit()
+
+def bump_counter(name: str, by: int = 1):
+    _conn.execute(
+        "INSERT INTO counters (name, value) VALUES (?, ?) "
+        "ON CONFLICT(name) DO UPDATE SET value = value + ?",
+        (name, by, by),
+    )
+    _conn.commit()
+
+def get_counter(name: str) -> int:
+    row = _conn.execute("SELECT value FROM counters WHERE name = ?", (name,)).fetchone()
+    return row[0] if row else 0
+
+def bump_action(action: str):
+    _conn.execute("UPDATE action_counts SET count = count + 1 WHERE action = ?", (action,))
+    _conn.commit()
+
+def top_actions(limit: int = 14):
+    return _conn.execute(
+        "SELECT action, count FROM action_counts ORDER BY count DESC LIMIT ?",
+        (limit,),
+    ).fetchall()
+
+def add_user(user_id: int, first_name: str, invited_by: int | None = None) -> bool:
+    """Возвращает True, если пользователь новый."""
+    cur = _conn.execute(
+        "INSERT OR IGNORE INTO users (user_id, first_name, invited_by) VALUES (?, ?, ?)",
+        (user_id, first_name, invited_by),
+    )
+    _conn.commit()
+    return cur.rowcount > 0
+
+def all_users():
+    return _conn.execute("SELECT user_id, first_name FROM users").fetchall()
+
+def user_ids():
+    return [row[0] for row in _conn.execute("SELECT user_id FROM users")]
+
+def bump_referral(inviter_id: int):
+    _conn.execute(
+        "INSERT INTO referrals (inviter_id, count) VALUES (?, 1) "
+        "ON CONFLICT(inviter_id) DO UPDATE SET count = count + 1",
+        (inviter_id,),
+    )
+    _conn.commit()
+
+def top_inviters(limit: int = 5):
+    return _conn.execute(
+        "SELECT inviter_id, count FROM referrals ORDER BY count DESC LIMIT ?", (limit,)
+    ).fetchall()
+
+def invited_total() -> int:
+    return _conn.execute(
+        "SELECT COUNT(*) FROM users WHERE invited_by IS NOT NULL"
+    ).fetchone()[0]
+# ---------------------------------
 
 
 def action_keyboard(action: str, actor_id: int) -> InlineKeyboardMarkup:
@@ -167,7 +244,6 @@ def main_menu() -> InlineKeyboardMarkup:
     ])
 
 
-
 def actions_menu() -> InlineKeyboardMarkup:
     buttons = [
         InlineKeyboardButton(text=item["label"], callback_data=f"action:{action}")
@@ -187,12 +263,11 @@ def cancel_menu() -> InlineKeyboardMarkup:
 def invite_menu(user_id: int) -> InlineKeyboardMarkup:
     link = f"https://t.me/{BOT_NAME.lstrip('@')}?start=invite_{user_id}"
     share_text = (
-        "Нашла бот, где можно отправлять обнимашки, поцелуи и другие нежности 💕\n"
+        "Нашёл бот, где можно отправлять обнимашки, поцелуи и другие нежности 💕\n"
         "Заходи: жмёшь действие — и оно летит тому, кого выберешь. "
         "А «Испытать удачу» отправляет нежность случайному человеку!\n"
         f"{link}"
     )
-    from urllib.parse import quote
     share_url = f"https://t.me/share/url?url={quote(link)}&text={quote(share_text)}"
     return InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(text="📤 Поделиться", url=share_url)],
@@ -202,7 +277,7 @@ def invite_menu(user_id: int) -> InlineKeyboardMarkup:
 
 @dp.callback_query(F.data == "show_actions")
 async def show_actions(callback: CallbackQuery):
-    STATS["actions_menu"] += 1
+    bump_counter("actions_menu")
     await callback.message.edit_text("Выбери действие 💕", reply_markup=actions_menu())
     await callback.answer()
 
@@ -214,8 +289,8 @@ async def send_action(callback: CallbackQuery):
     if not item:
         await callback.answer("Что-то пошло не так", show_alert=True)
         return
-    STATS["offers_sent"] += 1
-    ACTION_COUNTS[action] += 1
+    bump_counter("offers_sent")
+    bump_action(action)
     actor = callback.from_user.first_name or "Кто-то"
     await bot.send_message(
         chat_id=callback.message.chat.id,
@@ -228,7 +303,8 @@ async def send_action(callback: CallbackQuery):
 @dp.callback_query(F.data == "invite")
 async def invite_callback(callback: CallbackQuery):
     uid = callback.from_user.id
-    count = REFERRALS.get(uid, 0)
+    row = _conn.execute("SELECT count FROM referrals WHERE inviter_id = ?", (uid,)).fetchone()
+    count = row[0] if row else 0
     await callback.message.edit_text(
         f"✉️ Твоя личная ссылка:\n"
         f"https://t.me/{BOT_NAME.lstrip('@')}?start=invite_{uid}\n\n"
@@ -241,7 +317,7 @@ async def invite_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "suggest")
 async def suggest_start(callback: CallbackQuery):
-    STATS["suggest_started"] += 1
+    bump_counter("suggest_started")
     PENDING_SUGGEST.add(callback.from_user.id)
     await callback.message.edit_text(
         "Напиши свою идею для бота. Для возврата нажми «↩ Вернуться в меню».",
@@ -254,7 +330,7 @@ async def suggest_start(callback: CallbackQuery):
 async def to_main(callback: CallbackQuery):
     if callback.from_user.id in PENDING_SUGGEST:
         PENDING_SUGGEST.discard(callback.from_user.id)
-        STATS["suggest_dropped"] += 1
+        bump_counter("suggest_dropped")
     await callback.message.edit_text(
         "Ну-ну, кто здесь хочет немного нежностей? 😏\n\nВыбирай кнопку — и вперёд 💋",
         reply_markup=main_menu(),
@@ -312,9 +388,9 @@ async def rp_callback(callback: CallbackQuery):
         return
 
     if decision == "yes":
-        STATS["accepted"] += 1
+        bump_counter("accepted")
     else:
-        STATS["declined"] += 1
+        bump_counter("declined")
 
     item = ACTIONS[action]
     text = (item["accepted"] if decision == "yes" else item["declined"]).format(
@@ -331,7 +407,7 @@ async def rp_callback(callback: CallbackQuery):
 
 @dp.callback_query(F.data == "luck")
 async def luck_start(callback: CallbackQuery):
-    STATS["luck_used"] += 1
+    bump_counter("luck_used")
     await callback.message.edit_text(
         "🎲 Испытать удачу. Выбери действие — и оно улетит случайному человеку.",
         reply_markup=actions_menu(),
@@ -350,7 +426,7 @@ async def luck_send(callback: CallbackQuery):
     uid = callback.from_user.id
     fname = callback.from_user.first_name or "Кто-то"
 
-    others = [(u, f) for u, f in USERS if u != uid]
+    others = [(u, f) for u, f in all_users() if u != uid]
     if not others:
         await callback.answer("Пока не с кем играть. Пусть кто-нибудь ещё нажмёт /start 😊", show_alert=True)
         return
@@ -371,8 +447,8 @@ async def luck_send(callback: CallbackQuery):
         await callback.answer()
         return
 
-    STATS["offers_sent"] += 1
-    ACTION_COUNTS[action] += 1
+    bump_counter("offers_sent")
+    bump_action(action)
 
     await callback.message.edit_text(
         f"Твоё «{item['label']}» улетело к {target_name}. Что ответит — узнаем, когда он нажмёт кнопку 💕",
@@ -392,31 +468,30 @@ async def cmd_stats(message: Message):
         await message.answer("Эта команда только для создателя 🤫")
         return
 
-    top = sorted(ACTION_COUNTS.items(), key=lambda x: x[1], reverse=True)
+    top = top_actions()
     top_lines = "\n".join(
-        f"• {ACTIONS[k]['label']}: {v}" for k, v in top if v > 0
+        f"• {ACTIONS[action]['label']}: {count}" for action, count in top if count > 0
     ) or "• пока пусто"
 
-    inviter_names = dict(USERS)
-    top_inviters = sorted(REFERRALS.items(), key=lambda x: x[1], reverse=True)[:5]
+    names = {uid: fname for uid, fname in all_users()}
     inviter_lines = "\n".join(
-        f"• {inviter_names.get(uid, 'кто-то')} — {cnt}" for uid, cnt in top_inviters if cnt > 0
+        f"• {names.get(inviter_id, 'кто-то')} — {count}"
+        for inviter_id, count in top_inviters() if count > 0
     ) or "• пока никто никого не позвал"
 
-    unanswered = STATS["offers_sent"] - STATS["accepted"] - STATS["declined"]
-    invited_total = len(INVITED_BY)
+    unanswered = get_counter("offers_sent") - get_counter("accepted") - get_counter("declined")
 
     await message.answer(
         "📊 Статистика бота\n\n"
-        f"👥 Уникальных пользователей: {len(USERS)}\n"
-        f"🚀 Нажатий /start: {STATS['starts']}\n"
-        f"✉️ Пришли по приглашению: {invited_total}\n\n"
-        f"💌 Предложений отправлено: {STATS['offers_sent']}\n"
-        f"✅ Принято: {STATS['accepted']}\n"
-        f"❌ Отклонено: {STATS['declined']}\n"
+        f"👥 Уникальных пользователей: {len(all_users())}\n"
+        f"🚀 Нажатий /start: {get_counter('starts')}\n"
+        f"✉️ Пришли по приглашению: {invited_total()}\n\n"
+        f"💌 Предложений отправлено: {get_counter('offers_sent')}\n"
+        f"✅ Принято: {get_counter('accepted')}\n"
+        f"❌ Отклонено: {get_counter('declined')}\n"
         f"⌛ Без ответа: {unanswered}\n\n"
-        f"🎲 Бросков «удачи»: {STATS['luck_used']}\n\n"
-        f"💬 Идей: начато {STATS['suggest_started']} | отправлено {STATS['suggest_sent']} | брошено {STATS['suggest_dropped']}\n\n"
+        f"🎲 Бросков «удачи»: {get_counter('luck_used')}\n\n"
+        f"💬 Идей: начато {get_counter('suggest_started')} | отправлено {get_counter('suggest_sent')} | брошено {get_counter('suggest_dropped')}\n\n"
         "🔥 Популярность действий:\n"
         f"{top_lines}\n\n"
         "🏆 Топ приглашающих:\n"
@@ -428,8 +503,6 @@ async def cmd_stats(message: Message):
 async def cmd_start(message: Message):
     uid = message.from_user.id
     fname = message.from_user.first_name or "Пользователь"
-    is_new = uid not in [u for u, _ in USERS]
-    STATS["starts"] += 1
 
     referrer_id = None
     if message.text and message.text.startswith("/start "):
@@ -440,23 +513,22 @@ async def cmd_start(message: Message):
             except ValueError:
                 referrer_id = None
 
-    if is_new:
-        USERS.append((uid, fname))
-        if referrer_id and referrer_id != uid and referrer_id in [u for u, _ in USERS]:
-            INVITED_BY[uid] = referrer_id
-            REFERRALS[referrer_id] = REFERRALS.get(referrer_id, 0) + 1
+    is_new = add_user(uid, fname, invited_by=referrer_id if referrer_id != uid else None)
+    bump_counter("starts")
+
+    hello = ""
+    if is_new and referrer_id and referrer_id != uid:
+        if referrer_id in user_ids():
+            bump_referral(referrer_id)
             try:
                 await bot.send_message(
                     chat_id=referrer_id,
                     text=f"🎉 {fname} присоединился(ась) по твоей ссылке 💕",
                 )
             except Exception:
-                pass
-
-    hello = ""
-    if referrer_id and uid in INVITED_BY:
-        ref_names = dict(USERS)
-        hello = f"\nТебя пригласил(а) {ref_names.get(referrer_id, 'друг')} 💋"
+                pass  # пригласивший мог заблокировать бота
+            names = {u: f for u, f in all_users()}
+            hello = f"\nТебя пригласил(а) {names.get(referrer_id, 'друг')} 💋"
 
     await message.answer(
         f"Ну-ну, кто здесь хочет немного нежностей? 😏{hello}\n\nВыбирай кнопку — и вперёд.",
@@ -470,12 +542,15 @@ async def handle_message(message: Message):
         PENDING_SUGGEST.discard(message.from_user.id)
         if ADMIN_ID:
             try:
-                username = f"@{message.from_user.username}" if message.from_user.username else message.from_user.first_name
+                username = (
+                    f"@{message.from_user.username}"
+                    if message.from_user.username else message.from_user.first_name
+                )
                 await bot.send_message(
                     chat_id=ADMIN_ID,
                     text=f"💡 Предложение от {username} (ID: {message.from_user.id}):\n\n{message.text}",
                 )
-                STATS["suggest_sent"] += 1
+                bump_counter("suggest_sent")
                 await message.answer("Спасибо, идея ушла создателю ✨", reply_markup=main_menu())
             except Exception:
                 await message.answer("Не получилось переслать. Проверь ADMIN_ID.", reply_markup=main_menu())
@@ -487,6 +562,7 @@ async def handle_message(message: Message):
 
 
 async def main():
+    init_db()
     await dp.start_polling(bot)
 
 
