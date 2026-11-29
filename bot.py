@@ -484,6 +484,8 @@ async def cmd_id(message: Message):
 
 @dp.message(Command("stats"))
 async def cmd_stats(message: Message):
+    raise RuntimeError("тест ошибки")
+    
     if message.from_user.id != ADMIN_ID:
         await message.answer("Эта команда только для создателя 🤫")
         return
