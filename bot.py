@@ -467,14 +467,34 @@ def main_menu() -> InlineKeyboardMarkup:
 
 
 
-def actions_menu() -> InlineKeyboardMarkup:
-    buttons = [
-        InlineKeyboardButton(text=item["label"], callback_data=f"action:{action}")
-        for action, item in ACTIONS.items()
+PER_PAGE = 7
+
+
+def pages_count() -> int:
+    return (len(ACTIONS) + PER_PAGE - 1) // PER_PAGE
+
+
+def actions_menu(page: int = 0, prefix: str = "action") -> InlineKeyboardMarkup:
+    page = max(0, min(page, pages_count() - 1))
+    items = list(ACTIONS.items())
+    chunk = items[page * PER_PAGE:(page + 1) * PER_PAGE]
+
+    rows = [
+        [InlineKeyboardButton(text=item["label"], callback_data=f"{prefix}:{action}")]
+        for _, item in chunk
     ]
-    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+
+    nav = []
+    if page > 0:
+        nav.append(InlineKeyboardButton(text="← Назад", callback_data=f"page:{page - 1}:{prefix}"))
+    if page < pages_count() - 1:
+        nav.append(InlineKeyboardButton(text="Далее →", callback_data=f"page:{page + 1}:{prefix}"))
+    if nav:
+        rows.append(nav)
+
     rows.append([InlineKeyboardButton(text="↩ В главное меню", callback_data="main")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
 
 
 def cancel_menu() -> InlineKeyboardMarkup:
@@ -503,6 +523,20 @@ async def show_actions(callback: CallbackQuery):
     bump_counter("actions_menu")
     await callback.message.edit_text("Выбери действие 💕", reply_markup=actions_menu())
     await callback.answer()
+
+@dp.callback_query(F.data.startswith("page:"))
+async def change_page(callback: CallbackQuery):
+    _, page_str, prefix = callback.data.split(":")
+    page = int(page_str)
+
+    if prefix == "luck":
+        text = "🎲 Испытать удачу. Выбери действие — и оно улетит случайному человеку."
+    else:
+        text = "Выбери действие 💕"
+
+    await callback.message.edit_text(text, reply_markup=actions_menu(page, prefix))
+    await callback.answer()
+
 
 
 @dp.callback_query(F.data.startswith("action:"))
@@ -660,7 +694,11 @@ async def luck_start(callback: CallbackQuery):
     bump_counter("luck_used")
     await callback.message.edit_text(
         "🎲 Испытать удачу. Выбери действие — и оно улетит случайному человеку.",
-        reply_markup=actions_menu(),
+           await callback.message.edit_text(
+        "🎲 Испытать удачу. Выбери действие — и оно улетит случайному человеку.",
+        reply_markup=actions_menu(0, "luck"),
+    )
+
     )
     await callback.answer()
 
